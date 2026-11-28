@@ -1,6 +1,4 @@
-# VerifiX-AI
-
-AI-Powered Deepfake Image Detection Platform
+# VerifiX | AI-Powered Deepfake Detection Platform
 
 VerifiX is a full-stack AI-powered web application designed to analyze and detect manipulated or AI-generated images using advanced image analysis workflows. The platform provides secure authentication, real-time image scanning, scan history tracking, dashboard analytics, and AI-generated verification reports through a modern and responsive user interface.
 
