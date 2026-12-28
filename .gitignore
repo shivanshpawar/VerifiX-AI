@@ -1,7 +1,7 @@
 # --- Environment / Secrets (CRITICAL) ---
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 *.pem
 *.key
 certs/
@@ -36,16 +36,5 @@ Thumbs.db
 *.sublime-project
 
 # --- Build / Output ---
-# dist/
-# build/
-# out/
-# target/
-# *.exe
-# *.dll
-# *.so
-
-
-
-# --- Extra ---
-.excalidraw
-RENDER_DEPLOYMENT.md
+dist/
+coverage/
