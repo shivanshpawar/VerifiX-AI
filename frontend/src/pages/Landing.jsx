@@ -10,30 +10,19 @@ import Solution from '../components/landing/Solution';
 
 const Landing = () => {
   return (
-    <div className="relative bg-(--black) text-(--white) min-h-screen">
+    <div className="relative bg-(--black) text-(--white) min-h-screen sm:[--page-gutter:2.5rem]">
       {/* Navbar */}
       <Navbar />
 
-      {/* Hero Section */}
-      <Hero />
-
-      {/* Problem Section */}
-      <Problem />
-
-      {/* Solution Section */}
-      <Solution />
-
-      {/* Features */}
-      <Features />
-
-      {/* How It Works Section */}
-      <Process />
-
-      {/* Trust Section */}
-      <Trust />
-
-      {/* CTA */}
-      <CTA />
+      <main>
+        <Hero />
+        <Problem />
+        <Solution />
+        <Features />
+        <Process />
+        <Trust />
+        <CTA />
+      </main>
 
       {/* Footer */}
       <Footer />

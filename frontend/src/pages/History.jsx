@@ -1,9 +1,51 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import Navbar from '../components/layout/Navbar'
 import Footer from '../components/layout/Footer'
-import { api } from '../lib/api'
+import ScanPageActions from '../components/layout/ScanPageActions'
+import { percent } from '../lib/results'
+import { api, messageFor } from '../lib/api'
 import { CloudAlert } from 'lucide-react'
+
+function DeleteScanDialog({ scan, busy, error, onCancel, onDelete }) {
+    const dialog = useRef(null)
+
+    useLayoutEffect(() => {
+        const panel = dialog.current
+        panel.showModal()
+        return () => panel.close()
+    }, [])
+
+    return (
+        <dialog
+            ref={dialog}
+            aria-labelledby="delete-title"
+            aria-describedby="delete-description"
+            className="m-auto w-[calc(100%-2rem)] max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl bg-(--black) text-(--white) shadow-2xl backdrop:bg-black/70 backdrop:backdrop-blur-sm"
+            onCancel={event => {
+                event.preventDefault()
+                if (!busy) onCancel()
+            }}
+        >
+            <div className="glass-container rounded-2xl p-5 sm:p-6">
+                <h2 id="delete-title" className="text-xl font-bold">Delete this scan?</h2>
+                <div id="delete-description" className="mt-3 text-sm leading-relaxed">
+                    <p className="font-semibold wrap-anywhere">{scan.title || 'Untitled scan'}</p>
+                    {scan.scannedAt && <p className="text-xs text-(--gray)">{new Date(scan.scannedAt).toLocaleString()}</p>}
+                    <p className="mt-3 text-(--gray)">This removes the saved report and preview from your history. You can’t undo this action.</p>
+                </div>
+                {error && <p role="alert" className="mt-3 text-sm text-(--danger)">{error}</p>}
+                <div className="mt-6 flex flex-wrap justify-end gap-3">
+                    <button type="button" className="btn-secondary glass-container" disabled={busy} onClick={onCancel}>Cancel</button>
+                    <button type="button" className="btn-secondary border border-(--danger)/40 bg-(--danger)/10 text-(--danger) hover:bg-(--danger)/20 disabled:opacity-60"
+                        disabled={busy} onClick={onDelete}>
+                        {busy ? 'Deleting…' : 'Delete scan'}
+                    </button>
+                </div>
+            </div>
+        </dialog>
+    )
+}
 
 const History = () => {
     const [items, setItems] = useState([])
@@ -12,44 +54,55 @@ const History = () => {
     const [limit] = useState(9)
     const [error, setError] = useState('')
     const [loading, setLoading] = useState(false)
-    const navigate = useNavigate()
+    const [deleteTarget, setDeleteTarget] = useState(null)
+    const [deleteError, setDeleteError] = useState('')
+    const [deleting, setDeleting] = useState(false)
+    const pending = useRef(null)
+    const totalPages = Math.max(1, Math.ceil(total / limit))
 
-    // Pagination
-    const totalPages = useMemo(() => Math.max(1, Math.ceil(total / limit)), [total, limit])
-
-    // Load history
-    const load = async (nextPage) => {
+    const load = useCallback(async nextPage => {
+        pending.current?.abort()
+        const controller = new AbortController()
+        pending.current = controller
         setError('')
         setLoading(true)
         try {
-            const res = await api.get('/history', { params: { page: nextPage, limit } })
-            setItems(res.data?.data ?? [])
-            setTotal(res.data?.total ?? 0)
-            setPage(res.data?.page ?? nextPage)
+            const { data } = await api.get('/history', { params: { page: nextPage, limit }, signal: controller.signal })
+            if (controller.signal.aborted) return
+            setItems(data.data)
+            setTotal(data.total)
+            setPage(data.page)
         } catch (err) {
-            if (err?.response?.status === 401) {
-                navigate('/signin', { replace: true })
-                return
-            }
-            setError(err?.response?.data?.message ?? 'Unable to load history.')
+            if (!controller.signal.aborted) setError(messageFor(err))
         } finally {
-            setLoading(false)
+            if (!controller.signal.aborted) setLoading(false)
         }
-    }
+    }, [limit])
 
     useEffect(() => {
         load(1)
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [])
+        return () => pending.current?.abort()
+    }, [load])
 
-    // Delete history
-    const onDelete = async (scanId) => {
-        setError('')
+    const onDelete = async () => {
+        if (deleting || loading || !deleteTarget) return
+        const { scanId } = deleteTarget
+        setDeleteError('')
+        setDeleting(true)
+        const controller = new AbortController()
+        pending.current = controller
         try {
-            await api.delete(`/history/${scanId}`)
-            await load(page)
+            await api.delete('/history/' + scanId, { signal: controller.signal })
+            if (controller.signal.aborted) return
+            setDeleteTarget(null)
+            setItems(rows => rows.filter(row => row.scanId !== scanId))
+            setTotal(total - 1)
+            pending.current = null
+            await load(Math.min(page, Math.max(1, Math.ceil((total - 1) / limit))))
         } catch (err) {
-            setError(err?.response?.data?.message ?? 'Failed to delete history item.')
+            if (!controller.signal.aborted) setDeleteError(messageFor(err))
+        } finally {
+            if (!controller.signal.aborted) setDeleting(false)
         }
     }
 
@@ -65,33 +118,29 @@ const History = () => {
         <div className="min-h-screen bg-(--black) text-(--white)">
             <Navbar />
 
-            <div className="mx-auto max-w-6xl px-5 sm:px-15 pt-24 pb-12">
-                <div className="flex items-start justify-between gap-4">
+            <main className="page lg:px-15">
+                <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
                     <div>
                         <h1 className="text-3xl sm:text-4xl font-black tracking-tight">History</h1>
                         <p className="mt-2 text-(--gray)">Your recent scans and reports.</p>
                     </div>
-                    <Link
-                        to="/scan"
-                        className="inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-semibold bg-linear-to-t from-(--primary)/80 to-(--secondary)/80 hover:bg-(--primary) transition-all"
-                    >
-                        New scan
-                    </Link>
+                    <ScanPageActions />
                 </div>
 
                 {error ? (
-                    <div className="mt-6 rounded-2xl flex items-center gap-2 p-3 border border-(--danger)/35 bg-(--danger)/10 text-(--danger) text-sm">
-                        <CloudAlert /> {error}
+                    <div role="alert" className="mt-6 rounded-2xl flex items-center gap-2 p-3 border border-(--danger)/35 bg-(--danger)/10 text-(--danger) text-sm">
+                        <CloudAlert /> {error} <button className="underline" onClick={() => load(page)}>Reload</button>
                     </div>
                 ) : null}
 
-                <div className="mt-6 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+                {!loading && !error && !items.length && <p className="mt-6 text-(--gray)">No saved scans yet.</p>}
+                <div className="mt-6 grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
                     {items.map((it) => (
                         <div key={it.scanId} className="glass-container hover:scale-102 transition-all rounded-2xl overflow-hidden">
                             <div className="relative h-40 overflow-hidden border-b border-(--white)/10 bg-(--black)">
                                 {it.thumbnail ? (
                                     <>
-                                        <img
+                                        <img loading="lazy" decoding="async" width="120" height="120"
                                             alt={it.title || 'Scan thumbnail'}
                                             className="h-full w-full object-cover"
                                             src={`data:image/jpeg;base64,${it.thumbnail}`}
@@ -116,10 +165,10 @@ const History = () => {
                                     </div>
                                 </div>
 
-                                <div className="mt-4 flex items-center justify-between gap-3">
+                                <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
                                     <div className="text-xs text-(--white)/80">
-                                        Confidence:{' '}
-                                        <span className="font-semibold text-(--white)">{it.confidencePercent ?? '—'}%</span>
+                                        Manipulation risk ·{' '}
+                                        <span className="font-semibold text-(--white)">{percent(it.scorePercent)}</span>
                                     </div>
                                     <div className="flex gap-2">
                                         <Link
@@ -130,7 +179,12 @@ const History = () => {
                                         </Link>
                                         <button
                                             type="button"
-                                            onClick={() => onDelete(it.scanId)}
+                                            disabled={loading || deleting}
+                                            aria-haspopup="dialog"
+                                            onClick={() => {
+                                                setDeleteError('')
+                                                setDeleteTarget(it)
+                                            }}
                                             className="rounded-full px-3 py-1.5 text-xs font-semibold border border-(--danger)/40 bg-(--danger)/10 text-(--danger) hover:scale-105 cursor-pointer transition-all"
                                         >
                                             Delete
@@ -149,7 +203,7 @@ const History = () => {
                     <div className="flex gap-2">
                         <button
                             type="button"
-                            disabled={page <= 1 || loading}
+                            disabled={page <= 1 || loading || deleting}
                             onClick={() => load(page - 1)}
                             className="rounded-full px-4 py-2 text-sm font-semibold glass-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer hover:scale-105 transition-all"
                         >
@@ -157,7 +211,7 @@ const History = () => {
                         </button>
                         <button
                             type="button"
-                            disabled={page >= totalPages || loading}
+                            disabled={page >= totalPages || loading || deleting}
                             onClick={() => load(page + 1)}
                             className="rounded-full px-4 py-2 text-sm font-semibold glass-container disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer hover:scale-105 transition-all"
                         >
@@ -165,8 +219,15 @@ const History = () => {
                         </button>
                     </div>
                 </div>
-            </div>
+            </main>
 
+            {deleteTarget && <DeleteScanDialog
+                scan={deleteTarget}
+                busy={deleting}
+                error={deleteError}
+                onCancel={() => setDeleteTarget(null)}
+                onDelete={onDelete}
+            />}
             <Footer />
         </div>
     )

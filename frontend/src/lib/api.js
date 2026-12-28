@@ -1,102 +1,44 @@
 import axios from 'axios'
 
-function normalizeBaseURL(url) {
-  return url.replace(/\/+$/, '')
-}
-
-function getApiBaseURL() {
-  const configuredBaseURL = import.meta.env.VITE_API_BASE_URL?.trim()
-
-  if (configuredBaseURL) return normalizeBaseURL(configuredBaseURL)
-
-  if (import.meta.env.DEV) return 'http://localhost:3000/api/v1'
-
-  throw new Error('VITE_API_BASE_URL is required for production builds.')
-}
-
-const apiBaseURL = getApiBaseURL()
-const authRedirectIgnoredPaths = ['/auth/login', '/auth/register']
-const AUTH_TOKEN_KEY = 'verifix_auth_token'
-
-let unauthorizedHandler = null
+const baseURL = import.meta.env.VITE_API_BASE_URL?.trim().replace(/\/+$/, '') ||
+  (import.meta.env.DEV ? 'http://localhost:3000/api/v1' : '/api/v1')
 
 export const api = axios.create({
-  baseURL: apiBaseURL,
-  withCredentials: true,
-  headers: {
-    'Content-Type': 'application/json',
-  },
+  baseURL, withCredentials: true, timeout: 15000, headers: { 'X-VerifiX': '1' },
 })
 
-export function getAuthToken() {
-  try {
-    return localStorage.getItem(AUTH_TOKEN_KEY)
-  } catch {
-    return null
-  }
-}
+// Cookies are the default. A cookie-blocked browser can use a session confined to this tab.
+let bearer = null
+let generation = 0
+let onUnauthorized
 
-export function setAuthToken(token) {
-  try {
-    if (token) localStorage.setItem(AUTH_TOKEN_KEY, token)
-    else localStorage.removeItem(AUTH_TOKEN_KEY)
-  } catch {
-    /* storage may be unavailable */
-  }
-}
-
-export function clearAuthToken() {
-  setAuthToken(null)
+export function setSession(token) {
+  bearer = token || null
+  generation++
 }
 
 export function registerUnauthorizedHandler(handler) {
-  unauthorizedHandler = handler
-
-  return () => {
-    if (unauthorizedHandler === handler) {
-      unauthorizedHandler = null
-    }
-  }
+  onUnauthorized = handler
+  return () => { if (onUnauthorized === handler) onUnauthorized = null }
 }
 
-function shouldHandleUnauthorized(error) {
-  const status = error?.response?.status
-  const requestConfig = error?.config ?? {}
-  const requestUrl = String(requestConfig.url ?? '')
-
-  if (status !== 401) return false
-  if (requestConfig.skipAuthRedirect) return false
-
-  return !authRedirectIgnoredPaths.some((path) => requestUrl.includes(path))
-}
-
-api.interceptors.request.use((config) => {
-  const token = getAuthToken()
-
-  if (token) {
-    config.headers = config.headers ?? {}
-
-    if (typeof config.headers.set === 'function') {
-      if (!config.headers.has?.('Authorization')) {
-        config.headers.set('Authorization', `Bearer ${token}`)
-      }
-    } else if (!config.headers.Authorization) {
-      config.headers.Authorization = `Bearer ${token}`
-    }
-  }
-
+api.interceptors.request.use(config => {
+  config.sessionGeneration = generation
+  if (bearer) config.headers.set('Authorization', 'Bearer ' + bearer)
   return config
 })
 
-// AI code: Centralized 401 handling keeps expired sessions from leaving stale auth UI behind.
-api.interceptors.response.use(
-  (response) => response,
-  async (error) => {
-    if (shouldHandleUnauthorized(error) && unauthorizedHandler) {
-      await unauthorizedHandler(error)
-    }
-
-    return Promise.reject(error)
+api.interceptors.response.use(response => response, error => {
+  const config = error.config
+  if (error.response?.status === 401 && config?.sessionGeneration === generation && !config.skipAuthRedirect) {
+    onUnauthorized?.()
   }
-)
+  return Promise.reject(error)
+})
 
+export function messageFor(error) {
+  const message = error.response?.data?.message
+  if (typeof message === 'string') return message
+  if (error.code === 'ECONNABORTED') return 'The request timed out. Please try again.'
+  return 'Could not reach VerifiX. Check your connection and try again.'
+}

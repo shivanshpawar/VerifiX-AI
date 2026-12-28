@@ -1,135 +1,195 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { api, clearAuthToken, registerUnauthorizedHandler } from '../lib/api'
+import { createContext, startTransition, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
+import { api, registerUnauthorizedHandler, setSession } from '../lib/api'
 
 const AuthContext = createContext(null)
-const AUTH_PAGES = new Set(['/signin', '/signup'])
+const expiryKey = 'verifix_session_expiry'
+
+// A deadline only helps clear the UI after a reload. It never grants access.
+function previousDeadline() {
+  try { return Number(sessionStorage.getItem(expiryKey)) || null }
+  catch { return null }
+}
 
 export function AuthProvider({ children }) {
-  const [user, setUserState] = useState(null)
-  const [ready, setReady] = useState(false)
-  const isHandlingUnauthorizedRef = useRef(false)
-  const sessionRequestIdRef = useRef(0)
+  const navigate = useNavigate()
+  const { pathname } = useLocation()
+  const [user, setUser] = useState(null)
+  const [status, setStatus] = useState('loading')
+  const [temporary, setTemporary] = useState(false)
+  const [deadline, setDeadline] = useState(null)
+  const wasMember = useRef(false)
+  const requestId = useRef(0)
+  const channel = useRef(null)
 
-  // Session validation via server-side cookie and /auth/me endpoint
-  useEffect(() => {
-    let active = true
-
-    const validateSession = async () => {
-      const requestId = ++sessionRequestIdRef.current
-
-      try {
-        // Validate session using httpOnly cookie (browser sends it automatically with withCredentials: true)
-        const res = await api.get('/auth/me', { skipAuthRedirect: true })
-        if (!active || requestId !== sessionRequestIdRef.current) return
-        setUserState(res.data?.user ?? null)
-      } catch {
-        // No valid session or token expired
-        if (!active || requestId !== sessionRequestIdRef.current) return
-        setUserState(null)
-      } finally {
-        if (active && requestId === sessionRequestIdRef.current) setReady(true)
-      }
-    }
-
-    validateSession()
-
-    return () => {
-      active = false
-    }
+  const forget = useCallback((expired = false) => {
+    requestId.current++
+    setSession(null)
+    wasMember.current = false
+    setDeadline(null)
+    try { sessionStorage.removeItem(expiryKey) } catch { /* Storage can be disabled. */ }
+    setUser(null)
+    setTemporary(false)
+    setStatus(expired ? 'expired' : 'ready')
   }, [])
 
-  const redirectToSignIn = useCallback(() => {
-    const currentPath = window.location.pathname
-    if (AUTH_PAGES.has(currentPath)) return
-    window.location.replace('/signin')
-  }, [])
-
-  const clearAuth = useCallback(
-    async ({ redirectToLogin = false, notifyServer = false } = {}) => {
-      sessionRequestIdRef.current += 1
-      clearAuthToken()
-      setUserState(null)
-      setReady(true)
-
-      if (notifyServer) {
-        try {
-          // Clear httpOnly cookie on server
-          await api.post('/auth/logout', {}, { skipAuthRedirect: true })
-        } catch {
-          /* still clear client */
-        }
-      }
-
-      if (redirectToLogin) {
-        redirectToSignIn()
-      }
-    },
-    [redirectToSignIn]
-  )
-
-  const logout = useCallback(async () => {
-    await clearAuth({ notifyServer: true })
-  }, [clearAuth])
-
-  // Handle 401 responses by clearing auth and redirecting
-  useEffect(() => {
-    const unregister = registerUnauthorizedHandler(async () => {
-      if (isHandlingUnauthorizedRef.current) return
-
-      isHandlingUnauthorizedRef.current = true
-
-      try {
-        await clearAuth({ notifyServer: true, redirectToLogin: true })
-      } finally {
-        isHandlingUnauthorizedRef.current = false
-      }
-    })
-
-    return unregister
-  }, [clearAuth])
-
-  // Helper function to refresh user from server
-  const refreshUser = useCallback(async () => {
-    const requestId = ++sessionRequestIdRef.current
-
+  const acceptSession = useCallback(({ user, sessionRemainingMs }) => {
+    if (!user?.userId) throw new Error('Invalid session response')
+    if (Number.isFinite(sessionRemainingMs) && sessionRemainingMs <= 0) return forget(true)
+    const expires = Number.isFinite(sessionRemainingMs) ? Date.now() + sessionRemainingMs : null
+    wasMember.current = true
+    setDeadline(expires)
     try {
-      const res = await api.get('/auth/me', { skipAuthRedirect: true })
-      const nextUser = res.data?.user ?? null
+      if (expires) sessionStorage.setItem(expiryKey, String(expires))
+      else sessionStorage.removeItem(expiryKey)
+    } catch { /* The in-memory timer still works. */ }
+    setUser(user)
+    setStatus('ready')
+  }, [forget])
 
-      if (requestId === sessionRequestIdRef.current) {
-        setUserState(nextUser)
-        setReady(true)
-      }
-
-      return nextUser
-    } catch {
-      if (requestId === sessionRequestIdRef.current) {
-        setUserState(null)
-        setReady(true)
-      }
-
-      return null
+  useEffect(() => {
+    if (!deadline) return
+    // Sleeping tabs can miss timers. Check again as the page becomes visible.
+    let timer
+    function check() {
+      clearTimeout(timer)
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) forget(true)
+      else timer = setTimeout(check, Math.min(remaining, 2147483647))
     }
-  }, [])
+    check()
+    window.addEventListener('pageshow', check)
+    document.addEventListener('visibilitychange', check)
+    return () => {
+      clearTimeout(timer)
+      window.removeEventListener('pageshow', check)
+      document.removeEventListener('visibilitychange', check)
+    }
+  }, [deadline, forget])
 
-  const value = useMemo(
-    () => ({
-      user,
-      logout,
-      ready,
-      clearAuth,
-      refreshUser,
-      isAuthenticated: ready && !!user,
-    }),
-    [user, logout, ready, clearAuth, refreshUser]
-  )
+  useEffect(() => {
+    if (status !== 'expired') return
+    if (/^\/(scan|history|dashboard)(\/|$)/i.test(pathname)) {
+      navigate('/signin', { replace: true, state: { from: pathname, expired: true } })
+      return
+    }
+    setStatus('ready')
+  }, [status, navigate, pathname])
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
+  const refreshUser = useCallback(async signal => {
+    const id = ++requestId.current
+    setStatus('loading')
+    try {
+      const { data } = await api.get('/auth/session', { signal, skipAuthRedirect: true })
+      if (id !== requestId.current || signal?.aborted) return
+      if (data?.user === null) return forget(wasMember.current || Boolean(previousDeadline()))
+      acceptSession(data)
+    } catch (error) {
+      if (id !== requestId.current || signal?.aborted) return
+      const previous = previousDeadline()
+      if (error.response?.status === 401) forget(wasMember.current || Boolean(previous))
+      else if (previous && previous <= Date.now()) forget(true)
+      else {
+        if (previous) setDeadline(previous)
+        setStatus('offline')
+      }
+    }
+  }, [forget, acceptSession])
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem('verifix_auth_token')
+      localStorage.removeItem('verifix_guest_scan_used')
+    } catch { /* Storage can be disabled. */ }
+    const controller = new AbortController()
+    const unregister = registerUnauthorizedHandler(() => forget(true))
+    refreshUser(controller.signal)
+    return () => { unregister(); controller.abort() }
+  }, [forget, refreshUser])
+
+  useEffect(() => {
+    // Another tab can change the shared cookie. Broadcast only an invalidation,
+    // and always ask the API which account is active before showing its history.
+    if (temporary) return
+    const key = 'verifix-session'
+    const controller = new AbortController()
+    const recheck = () => {
+      setSession(null)
+      refreshUser(controller.signal)
+    }
+    let sessions
+    try {
+      sessions = new window.BroadcastChannel(key)
+      sessions.onmessage = recheck
+      channel.current = sessions
+    } catch {
+      // Some private browsing modes disable messaging or storage independently.
+      const onStorage = event => { if (event.key === key && event.newValue) recheck() }
+      window.addEventListener('storage', onStorage, { signal: controller.signal })
+      channel.current = {
+        postMessage() {
+          try {
+            localStorage.setItem(key, 'changed')
+            localStorage.removeItem(key)
+          } catch { /* The session can still be used within this tab. */ }
+        },
+      }
+    }
+    return () => {
+      controller.abort()
+      channel.current = null
+      sessions?.close()
+    }
+  }, [refreshUser, temporary])
+
+  async function authenticate(path, payload) {
+    const { data } = await api.post(path, payload, {
+      headers: { 'X-Session-Mode': 'auto' }, skipAuthRedirect: true,
+    })
+    const id = ++requestId.current
+    setSession(data.token)
+    setTemporary(Boolean(data.token))
+    try {
+      const verified = await api.get('/auth/me', { skipAuthRedirect: true })
+      if (id !== requestId.current) return
+      if (verified.data.user?.userId !== data.user?.userId || !verified.data.user?.userId) {
+        throw new Error('Session could not be verified')
+      }
+      acceptSession(verified.data)
+      if (!data.token) channel.current?.postMessage('changed')
+    } catch (error) {
+      if (id !== requestId.current) return
+      if (error.response?.status !== 401) setStatus('offline')
+      else forget()
+      throw error
+    }
+  }
+
+  async function logout({ to = '/', state = null } = {}) {
+    try {
+      await api.post('/auth/logout', {}, { skipAuthRedirect: true })
+    } catch (error) {
+      // A session that expired before the request is already signed out.
+      if (error.response?.status !== 401) throw error
+    }
+    if (!temporary) channel.current?.postMessage('changed')
+    // Change identity and route together. Otherwise the private-route guard can
+    // redirect first and carry a previous account's report URL into sign-in.
+    startTransition(() => {
+      forget()
+      navigate(to, { replace: true, state })
+    })
+  }
+
+  return <AuthContext.Provider value={{
+    user, logout, authenticate, refreshUser, temporary, status,
+    ready: status === 'ready', isAuthenticated: status === 'ready' && Boolean(user),
+  }}>{children}</AuthContext.Provider>
 }
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function useAuth() {
-  const ctx = useContext(AuthContext)
-  if (!ctx) throw new Error('useAuth must be used within AuthProvider')
-  return ctx
+  const context = useContext(AuthContext)
+  if (!context) throw new Error('useAuth must be used within AuthProvider')
+  return context
 }
