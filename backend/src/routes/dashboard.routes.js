@@ -1,10 +1,7 @@
-const express = require('express');
-const router = express.Router();
-const dashboardController = require("../controllers/dashboard.controller");
-const authMiddleware = require("../middleware/auth.middleware");
+const router = require('express').Router();
+const { getDashboard } = require('../controllers/dashboard.controller');
+const authenticate = require('../middleware/auth.middleware');
 
-
-// Authenticated route to get Deshboard Data
-router.get("/", authMiddleware, dashboardController.getDashboard);
+router.get('/', authenticate, getDashboard);
 
 module.exports = router;

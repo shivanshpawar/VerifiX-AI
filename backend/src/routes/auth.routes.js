@@ -1,20 +1,12 @@
-const express = require("express");
-const router = express.Router();
+const router = require('express').Router();
+const auth = require('../controllers/auth.controller');
+const authenticate = require('../middleware/auth.middleware');
+const limits = require('../middleware/limits');
 
-
-const authController = require("../controllers/auth.controller");
-const authMiddleware = require("../middleware/auth.middleware");
-
-// Register Route
-router.post("/register", authController.register);
-
-// Login Route
-router.post("/login", authController.login);
-
-// Logout — clears auth + guest trial cookies
-router.post("/logout", authController.logout);
-
-// Lightweight session check for restoring auth state after refresh.
-router.get("/me", authMiddleware, authController.getCurrentUser);
+router.post('/register', limits.authIp, limits.credentials, auth.register);
+router.post('/login', limits.authIp, limits.credentials, auth.login);
+router.post('/logout', auth.logout);
+router.get('/session', auth.probe, authenticate.optional, auth.getCurrentUser);
+router.get('/me', auth.probe, authenticate, auth.getCurrentUser);
 
 module.exports = router;

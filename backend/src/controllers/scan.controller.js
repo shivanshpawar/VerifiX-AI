@@ -1,227 +1,124 @@
-const { generateImageHash } = require("../utils/hash.util");
-const { analyzeImage } = require("../services/realityDefender.service");
-const { generateScanReport } = require("../services/geminiReport.service");
-const ImageAnalysis = require("../models/imageAnalysis.model");
-const UserScan = require("../models/userScan.model");
-const GuestScan = require("../models/guestScan.model");
-const sharp = require("sharp");
-const crypto = require("crypto");
-const { getCookieOptions } = require("../utils/cookie-options.util");
+const { randomUUID } = require('node:crypto');
+const { generateImageHash } = require('../utils/hash.util');
+const { scanResponse } = require('../utils/scanResponse');
+const { ApiError, invalid, publicError } = require('../utils/errors');
+const { getAnalysis } = require('../services/analysis.service');
+const { fingerprint, reserveGuest, takeQuota } = require('../services/limits.service');
+const { cookie } = require('../utils/cookie-options.util');
+const env = require('../config/env');
+const UserScan = require('../models/userScan.model');
+const ScanJob = require('../models/scanJob.model');
 
-// ─── Constants ────────────────────────────────────────────────────────────────
+const running = new Set();
+const receiptId = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+exports.drainScans = () => Promise.allSettled([...running]);
+const owner = req => req.user ? 'member:' + req.user.id : 'guest:' + fingerprint(req.ip);
+const missing = () => new ApiError(404, 'SCAN_NOT_FOUND', 'This scan is no longer available. Try scanning again.');
 
-const MODEL_DISPLAY_NAMES = {
-  "rd-img-ensemble": "Final AI Verdict",
-  "rd-context-img": "Context Analysis",
-  "rd-pine-img": "Facial Integrity Check",
-  "rd-full-pine-img": "Advanced Facial Analysis",
-  "rd-elm-img": "Texture Analysis",
-  "rd-full-elm-img": "Detailed Texture Scan",
-  "rd-oak-img": "Artifact Detection",
-  "rd-full-oak-img": "Advanced Artifact Detection",
-  "rd-cedar-img": "Image Consistency Check",
-  "rd-full-cedar-img": "Deep Consistency Analysis",
-};
-
-// ─── Private helpers ──────────────────────────────────────────────────────────
-
-/** Normalize raw RD model list into a clean, client-safe shape with display names. */
-function normalizeRdModels(raw) {
-  const models = raw?.models;
-  if (!models) return [];
-
-  const list = Array.isArray(models)
-    ? models
-    : Object.entries(models).map(([name, value]) => ({ name, ...value }));
-
-  return list
-    .map((m) => {
-      const name = String(m?.name ?? m?.model ?? m?.id ?? m?.key ?? "");
-      const status = m?.status ?? m?.verdict ?? m?.label ?? m?.result ?? null;
-
-      const scoreLike =
-        typeof m?.score === "number" ? m.score :
-          typeof m?.confidence === "number" ? m.confidence : null;
-
-      const rawPercent =
-        typeof m?.confidence_percent === "number" ? m.confidence_percent :
-          typeof scoreLike === "number" ? (scoreLike > 1 ? scoreLike : scoreLike * 100) : null;
-
-      const confidence_percent =
-        typeof rawPercent === "number"
-          ? Math.max(0, Math.min(100, Math.round(rawPercent)))
-          : null;
-
-      return {
-        name,
-        display_name: MODEL_DISPLAY_NAMES[name.toLowerCase()] ?? name,
-        status: status ? String(status) : null,
-        confidence_percent,
-      };
-    })
-    .filter((m) => m.name);
+function sendResult(res, scan) {
+  if (scan.guestResult) {
+    res.cookie('guest_scan_used', '1', { ...cookie, maxAge: 86400000 });
+    return res.json({ ...scanResponse(scan.guestResult), guest: true });
+  }
+  return res.json({ ...scanResponse(scan.result), scanId: scan._id, scannedAt: scan.scannedAt });
 }
 
-function hashValue(value) {
-  return crypto.createHash("sha256").update(value).digest("hex");
+async function processScan(input, trial, signal) {
+  const { media, fileInfo, user, title, thumbnail, requestId } = input;
+  const analysis = await getAnalysis(media, signal, requestId);
+  signal.throwIfAborted();
+  const result = { ...analysis, fileInfo };
+  if (trial) return { guestResult: result };
+  return UserScan.create({ user, imageHash: media.hash, result, title, thumbnail });
 }
 
-function getClientIp(req) {
-  const forwardedFor = req.get("x-forwarded-for");
-  const forwardedIp = forwardedFor?.split(",")?.[0]?.trim();
-
-  return forwardedIp || req.ip || req.socket?.remoteAddress || "unknown";
-}
-
-function getGuestFingerprint(req) {
-  const userAgent = req.get("user-agent") || "unknown";
-  const language = req.get("accept-language") || "";
-
-  return hashValue(`${getClientIp(req)}|${userAgent}|${language}`);
-}
-
-async function reserveGuestScan(req) {
+async function finishJob(id, input, trial, signal) {
   try {
-    return await GuestScan.create({ fingerprint: getGuestFingerprint(req) });
+    const scan = await processScan(input, trial, signal);
+    const saved = await ScanJob.updateOne({ _id: id }, { $set: trial ? scan : { scanId: scan._id } });
+    if (!saved.matchedCount) throw missing();
+    // A guest must be able to retrieve the result before the free scan is consumed.
+    if (trial) await trial.complete();
   } catch (error) {
-    if (error?.code === 11000) return null;
-    throw error;
+    if (trial) await trial.release();
+    const { status, code, message } = publicError(error);
+    console.error(JSON.stringify({ requestId: input.requestId, stage: 'scan', code }));
+    await ScanJob.updateOne({ _id: id }, {
+      $set: { failure: { status, code, message } }, $unset: { guestResult: 1 },
+    });
   }
 }
 
-/** Generate a small compressed thumbnail and return it as a base64 string. */
-async function generateThumbnail(buffer) {
-  const thumbnailBuffer = await sharp(buffer)
-    .resize(120, 120)
-    .jpeg({ quality: 35 })
-    .toBuffer();
-  return thumbnailBuffer.toString("base64");
+function pending(res, jobId) {
+  return res.status(202).set('Retry-After', '3').json({ jobId });
 }
 
-/**
- * Look up a cached analysis or run a fresh one.
- * Returns { analysis, models, source }.
- */
-async function getOrCreateAnalysis(imageHash, buffer, originalName) {
-  const cached = await ImageAnalysis.findOne({ imageHash });
-  if (cached) {
-    return {
-      analysis: cached,
-      models: normalizeRdModels(cached.aiRawResponse),
-      source: "CACHE",
+exports.scan = async (req, res) => {
+  if (res.destroyed) return;
+  // A browser-generated receipt lets the client check an upload even if the 202 is lost.
+  const id = req.query.async === '1' ? (req.get('X-Scan-Id') ?? randomUUID()) : null;
+  if (id !== null && !receiptId.test(id)) throw invalid('Invalid scan receipt.');
+  const controller = new AbortController();
+  const disconnect = () => controller.abort();
+  res.once('close', disconnect);
+  let trial;
+  try {
+    if (req.user) await takeQuota('account:' + req.user.id, env.dailyScans);
+    else trial = await reserveGuest(req.fingerprint);
+    const input = {
+      media: { hash: generateImageHash(req.file.buffer), buffer: req.file.buffer, extension: req.imageExtension },
+      user: req.user?.id, title: req.scanTitle, thumbnail: req.thumbnail, fileInfo: req.fileInfo, requestId: req.id,
     };
-  }
-
-  const rdResult = await analyzeImage(buffer, originalName);
-  const verdict = rdResult.verdict;
-  const confidencePercent = Math.round(rdResult.score * 100);
-  const aiRawResponse = rdResult.raw;
-  const models = normalizeRdModels(aiRawResponse);
-
-  const report = await generateScanReport({
-    verdict,
-    score: confidencePercent,
-    aiRawResponse,
-  });
-
-  const analysis = await ImageAnalysis.create({
-    imageHash,
-    verdict,
-    confidencePercent,
-    report,
-    aiRawResponse,
-  });
-
-  return { analysis, models, source: "NEW_ANALYSIS" };
-}
-
-// ─── Controllers ──────────────────────────────────────────────────────────────
-
-exports.createScan = async (req, res) => {
-  if (!req.file) {
-    return res.status(400).json({ message: "Image is required" });
-  }
-
-  const userId = req.user.id;
-  const { buffer, originalname: originalName } = req.file;
-  const title = req.body.title?.trim() || "Untitled Scan";
-
-  try {
-    const imageHash = generateImageHash(buffer);
-    const thumbnail = await generateThumbnail(buffer);
-
-    const { analysis, models, source } = await getOrCreateAnalysis(imageHash, buffer, originalName);
-
-    await UserScan.create({
-      user: userId,
-      imageHash,
-      analysis: analysis._id,
-      title,
-      thumbnail,
-    });
-
-    return res.status(200).json({
-      message: "Scan completed",
-      source,
-      verdict: analysis.verdict,
-      confidence_percent: analysis.confidencePercent,
-      manipulation_type: analysis.manipulationType ?? null,
-      report: analysis.report,
-      models,
-    });
+    const timeout = AbortSignal.timeout(env.scanMs);
+    if (id) {
+      controller.signal.throwIfAborted();
+      try {
+        await ScanJob.create({
+          _id: id, owner: owner(req), deadline: new Date(Date.now() + env.leaseMs),
+          expiresAt: new Date(Date.now() + env.leaseMs + 300000),
+        });
+      } catch (error) {
+        if (error.code === 11000) throw new ApiError(409, 'RECEIPT_USED', 'This scan receipt is already in use.');
+        throw error;
+      }
+      // A disconnect during receipt creation must not leave a job waiting for a worker.
+      if (controller.signal.aborted) {
+        await ScanJob.deleteOne({ _id: id });
+        controller.signal.throwIfAborted();
+      }
+      // The client can now disconnect between polls. No second upload or permanent worker is needed.
+      const task = finishJob(id, input, trial, timeout).catch(error => {
+        console.error(JSON.stringify({ requestId: input.requestId, stage: 'saveJob', type: error.name }));
+      });
+      running.add(task);
+      task.finally(() => running.delete(task));
+      res.locals.scanTask = task;
+      return pending(res, id);
+    }
+    const scan = await processScan(input, trial, AbortSignal.any([controller.signal, timeout]));
+    if (trial) await trial.complete();
+    return sendResult(res, scan);
   } catch (error) {
-    return res.status(500).json({ message: "Scan failed", error: error.message });
+    if (trial) await trial.release();
+    if (!res.destroyed) throw error;
+  } finally {
+    res.off('close', disconnect);
   }
 };
 
-/** One free scan before sign-up — no auth, no UserScan record, sets a cookie on success. */
-exports.guestScan = async (req, res) => {
-  if (req.cookies?.guest_scan_used === "1") {
-    return res.status(403).json({
-      message: "Free trial scan used. Sign up or sign in to scan more images.",
-    });
+exports.status = async (req, res) => {
+  if (!receiptId.test(req.params.id)) throw missing();
+  const job = await ScanJob.findOne({
+    _id: req.params.id, owner: owner(req), expiresAt: { $gt: new Date() },
+  }).lean();
+  if (!job) throw missing();
+  if (job.failure) throw new ApiError(job.failure.status, job.failure.code, job.failure.message);
+  if (job.guestResult) return sendResult(res, job);
+  if (job.scanId && req.user) {
+    const scan = await UserScan.findOne({ _id: job.scanId, user: req.user.id }).select('result scannedAt').lean();
+    if (!scan) throw missing();
+    return sendResult(res, scan);
   }
-
-  if (!req.file) {
-    return res.status(400).json({ message: "Image is required" });
-  }
-
-  const { buffer, originalname: originalName = "upload.jpg" } = req.file;
-  let guestReservation = null;
-
-  try {
-    guestReservation = await reserveGuestScan(req);
-
-    if (!guestReservation) {
-      res.cookie("guest_scan_used", "1", getCookieOptions());
-      return res.status(403).json({
-        message: "Free trial scan used. Sign up or sign in to scan more images.",
-      });
-    }
-
-    const imageHash = generateImageHash(buffer);
-    const thumbnail = await generateThumbnail(buffer);
-
-    const { analysis, models, source } = await getOrCreateAnalysis(imageHash, buffer, originalName);
-
-    res.cookie("guest_scan_used", "1", getCookieOptions());
-
-    return res.status(200).json({
-      message: "Scan completed",
-      source,
-      guest: true,
-      verdict: analysis.verdict,
-      confidence_percent: analysis.confidencePercent,
-      manipulation_type: analysis.manipulationType ?? null,
-      report: analysis.report,
-      models,
-      thumbnail_preview: thumbnail,
-    });
-  } catch (error) {
-    if (guestReservation?._id) {
-      await GuestScan.deleteOne({ _id: guestReservation._id }).catch(() => {});
-    }
-
-    return res.status(500).json({ message: "Scan failed", error: error.message });
-  }
+  if (job.deadline <= new Date()) throw new ApiError(503, 'SCAN_INTERRUPTED', 'The scan was interrupted. Retry the same image.');
+  return pending(res, job._id);
 };

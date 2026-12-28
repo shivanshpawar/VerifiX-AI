@@ -1,21 +1,17 @@
-const env = require("../config/env");
+const env = require('../config/env');
 
-function getCookieOptions() {
-    const sameSite = env.cookie_same_site;
-    const secure = env.cookie_secure || sameSite === "none";
+const cookie = {
+  path: '/',
+  httpOnly: true,
+  sameSite: env.sameSite,
+  secure: env.secure,
+  partitioned: env.sameSite === 'none',
+};
 
-    return {
-        httpOnly: true,
-        secure,
-        sameSite,
-        maxAge: env.auth_cookie_max_age_ms,
-        path: "/",
-    };
+function clearSession(res) {
+  // Also clear the pre-upgrade unpartitioned cookie on split-site deployments.
+  if (cookie.partitioned) res.clearCookie('token', { ...cookie, partitioned: false });
+  res.clearCookie('token', cookie);
 }
 
-function getClearCookieOptions() {
-    const { maxAge, ...options } = getCookieOptions();
-    return options;
-}
-
-module.exports = { getCookieOptions, getClearCookieOptions };
+module.exports = { cookie, clearSession };

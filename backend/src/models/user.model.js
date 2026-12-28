@@ -1,41 +1,13 @@
 const mongoose = require('mongoose');
 
-
-// User Schema
 const userSchema = new mongoose.Schema({
-    // Email field
-    email: {
-        type: String,
-        required: true,
-        unique: true,
-        lowercase: true
-    },
+  email: { type: String, required: true, unique: true, lowercase: true, trim: true, maxlength: 254 },
+  fullName: {
+    firstName: { type: String, required: true, trim: true, maxlength: 80 },
+    lastName: { type: String, required: true, trim: true, maxlength: 80 },
+  },
+  password: { type: String, required: true, select: false },
+  sessions: { type: [String], select: false, default: [] },
+}, { timestamps: true });
 
-    // Full Name field
-    fullName: {
-        firstName: {
-            type: String,
-            required: true
-        },
-
-        lastName: {
-            type: String,
-            required: true
-        }
-    },
-
-    // Password field
-    password: {
-        type: String,
-        required: true
-    },
-
-},
-    {
-        timestamps: true
-    }
-)
-
-const userModel = mongoose.model("User", userSchema);
-
-module.exports = userModel;
+module.exports = mongoose.model('User', userSchema);

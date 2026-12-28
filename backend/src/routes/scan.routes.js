@@ -1,17 +1,13 @@
-const express = require("express");
-const router = express.Router()
+const router = require('express').Router();
+const authenticate = require('../middleware/auth.middleware');
+const { uploadIp } = require('../middleware/limits');
+const { gate, upload, validateImage } = require('../middleware/upload.middleware');
+const { checkGuest } = require('../services/limits.service');
+const { scan, status } = require('../controllers/scan.controller');
 
-const authMiddleware = require("../middleware/auth.middleware");
-const upload = require("../middleware/upload.middleware");
-const { createScan, guestScan } = require("../controllers/scan.controller");
-
-
-// Authenticated route to scan an image for deepfake detection
-router.post("/image", authMiddleware, upload.single("image"), createScan);
-
-// One guest scan before login (cookie-limited)
-router.post("/guest/image", upload.single("image"), guestScan);
+router.post('/image', uploadIp, authenticate, gate, upload, validateImage, scan);
+router.post('/guest/image', uploadIp, checkGuest, gate, upload, validateImage, scan);
+router.get('/status/:id', authenticate, status);
+router.get('/guest/status/:id', status);
 
 module.exports = router;
-
-
